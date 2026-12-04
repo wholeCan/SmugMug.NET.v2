@@ -48,77 +48,124 @@ namespace SmugMug.NET
         }
 
         #region REST Requests
-        private async Task<T> GetRequest<T>(string endpoint)
+        private async Task<T> GetRequest<T>(string endpoint, CancellationToken cancellationToken = default)
         {
-            return await GetRequest<T>(SMUGMUG_API_v2_BaseEndpoint, endpoint);
+            return await GetRequest<T>(SMUGMUG_API_v2_BaseEndpoint, endpoint, cancellationToken).ConfigureAwait(false);
         }
 
-        private async Task<T> GetRequest<T>(string baseAddress, string endpoint)
+        // One shared client for all GETs so connections are pooled and reused across requests.
+        // Per-request auth goes on the HttpRequestMessage, never on this shared instance.
+        // MaxConnectionsPerServer: .NET Framework defaults to 2 connections per host, which would
+        // cap parallel album loads at 2 regardless of how many threads we use.
+        private static readonly HttpClient _getClient = new HttpClient(new HttpClientHandler
         {
-            using (HttpClient client = new HttpClient())
+            MaxConnectionsPerServer = 16
+        });
+
+        private static long _throttledCount;
+
+        /// <summary>Number of HTTP 429 (throttled) responses received from SmugMug GET requests this process.</summary>
+        public static long ThrottledCount => Interlocked.Read(ref _throttledCount);
+
+        // Profiling: time spent waiting on HTTP and parsing JSON, summed across all threads.
+        private static long _httpTicks, _parseTicks, _responseBytes;
+        public static double HttpSeconds => TimeSpan.FromTicks(Interlocked.Read(ref _httpTicks)).TotalSeconds;
+        public static double ResponseMegabytes => Interlocked.Read(ref _responseBytes) / (1024.0 * 1024.0);
+        public static double ParseSeconds => TimeSpan.FromTicks(Interlocked.Read(ref _parseTicks)).TotalSeconds;
+
+        private async Task<HttpResponseMessage> SendGetAsync(string baseAddress, string endpoint, CancellationToken cancellationToken = default)
+        {
+            if (LoginType == LoginType.Anonymous)
             {
-                client.BaseAddress = new Uri(baseAddress);
-                client.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
-                if (LoginType == LoginType.Anonymous)
+                endpoint = string.Format("{0}{2}APIKey={1}", endpoint, smugmugTokenManager.ConsumerKey, endpoint.Contains('?') ? "&" : "?");
+            }
+            if (LoginType != LoginType.Anonymous && LoginType != LoginType.OAuth)
+            {
+                throw new NotSupportedException(string.Format("LoginType {0} is unsupported", LoginType));
+            }
+
+            // Throttling (429) and transient server errors (5xx) are retried with backoff. Without
+            // this, one throttled page throws, and the whole album is dropped from the index.
+            const int maxAttempts = 5;
+            for (int attempt = 1; ; attempt++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                var request = new HttpRequestMessage(HttpMethod.Get, new Uri(new Uri(baseAddress), endpoint));
+                request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+                if (LoginType == LoginType.OAuth)
                 {
-                    endpoint = string.Format("{0}{2}APIKey={1}", endpoint, smugmugTokenManager.ConsumerKey, endpoint.Contains('?') ? "&" : "?");
-                }
-                else if (LoginType == LoginType.OAuth)
-                {
-                    smugmugConsumer = new DesktopConsumer(smugmugServiceDescription, smugmugTokenManager);
+                    var consumer = new DesktopConsumer(smugmugServiceDescription, smugmugTokenManager);
                     HttpDeliveryMethods resourceHttpMethod = HttpDeliveryMethods.GetRequest | HttpDeliveryMethods.AuthorizationHeaderRequest;
 
                     var resourceEndpoint = new MessageReceivingEndpoint(baseAddress + endpoint, resourceHttpMethod);
-                    var httpRequest = smugmugConsumer.PrepareAuthorizedRequest(resourceEndpoint, smugmugTokenManager.AccessToken);
-                    client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("OAuth", httpRequest.Headers["Authorization"].Substring(6));
-                }
-                else
-                {
-                    throw new NotSupportedException(string.Format("LoginType {0} is unsupported", LoginType));
+                    var httpRequest = consumer.PrepareAuthorizedRequest(resourceEndpoint, smugmugTokenManager.AccessToken);
+                    request.Headers.Authorization = new AuthenticationHeaderValue("OAuth", httpRequest.Headers["Authorization"].Substring(6));
                 }
 
-                HttpResponseMessage httpResponse = client.GetAsync(endpoint).Result;
+                HttpResponseMessage response;
+                try
+                {
+                    var httpSw = Stopwatch.StartNew();
+                    response = await _getClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
+                    Interlocked.Add(ref _httpTicks, httpSw.Elapsed.Ticks);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex) when ((ex is HttpRequestException || ex is TaskCanceledException) && attempt < maxAttempts)
+                {
+                    // Dropped/reset connection or request timeout under load: back off and retry.
+                    var networkDelay = TimeSpan.FromSeconds(Math.Pow(2, attempt));
+                    System.Diagnostics.Trace.WriteLine(string.Format("GET {0} failed ({1}); retrying in {2}s (attempt {3}/{4})", endpoint, ex.Message, networkDelay.TotalSeconds, attempt, maxAttempts));
+                    await Task.Delay(networkDelay, cancellationToken).ConfigureAwait(false);
+                    continue;
+                }
+                if ((int)response.StatusCode == 429)
+                {
+                    Interlocked.Increment(ref _throttledCount);
+                }
+                bool retryable = (int)response.StatusCode == 429 || (int)response.StatusCode >= 500;
+                if (!retryable || attempt >= maxAttempts)
+                {
+                    return response;
+                }
+
+                var delay = response.Headers.RetryAfter?.Delta ?? TimeSpan.FromSeconds(Math.Pow(2, attempt));
+                System.Diagnostics.Trace.WriteLine(string.Format("GET {0} returned {1}; retrying in {2}s (attempt {3}/{4})", endpoint, (int)response.StatusCode, delay.TotalSeconds, attempt, maxAttempts));
+                response.Dispose();
+                await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        private async Task<T> GetRequest<T>(string baseAddress, string endpoint, CancellationToken cancellationToken = default)
+        {
+            using (HttpResponseMessage httpResponse = await SendGetAsync(baseAddress, endpoint, cancellationToken).ConfigureAwait(false))
+            {
                 System.Diagnostics.Trace.WriteLine(string.Format("GET {0}", httpResponse.RequestMessage.RequestUri));
                 httpResponse.EnsureSuccessStatusCode();
-                GetResponseStub<T> contentResponse = await httpResponse.Content.ReadAsAsync<GetResponseStub<T>>();
+                GetResponseStub<T> contentResponse = await httpResponse.Content.ReadAsAsync<GetResponseStub<T>>(cancellationToken).ConfigureAwait(false);
                 System.Diagnostics.Trace.WriteLine(string.Format("---{0}:{1}", contentResponse.Code, contentResponse.Message));
 
                 return contentResponse.Response;
             }
         }
 
-        private async Task<Tuple<T, Dictionary<string, TE>>> GetRequestWithExpansions<T, TE>(string endpoint)
+        private async Task<Tuple<T, Dictionary<string, TE>>> GetRequestWithExpansions<T, TE>(string endpoint, CancellationToken cancellationToken = default)
         {
-            return await GetRequestWithExpansions<T, TE>(SMUGMUG_API_v2_BaseEndpoint, endpoint);
+            return await GetRequestWithExpansions<T, TE>(SMUGMUG_API_v2_BaseEndpoint, endpoint, cancellationToken).ConfigureAwait(false);
         }
-        private async Task<Tuple<T, Dictionary<string, TE>>> GetRequestWithExpansions<T, TE>(string baseAddress, string endpoint)
+        private async Task<Tuple<T, Dictionary<string, TE>>> GetRequestWithExpansions<T, TE>(string baseAddress, string endpoint, CancellationToken cancellationToken = default)
         {
-            using (HttpClient client = new HttpClient())
+            using (HttpResponseMessage httpResponse = await SendGetAsync(baseAddress, endpoint, cancellationToken).ConfigureAwait(false))
             {
-                client.BaseAddress = new Uri(baseAddress);
-                client.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
-                if (LoginType == LoginType.Anonymous)
-                {
-                    endpoint = string.Format("{0}{2}APIKey={1}", endpoint, smugmugTokenManager.ConsumerKey, endpoint.Contains('?') ? "&" : "?");
-                }
-                else if (LoginType == LoginType.OAuth)
-                {
-                    smugmugConsumer = new DesktopConsumer(smugmugServiceDescription, smugmugTokenManager);
-                    HttpDeliveryMethods resourceHttpMethod = HttpDeliveryMethods.GetRequest | HttpDeliveryMethods.AuthorizationHeaderRequest;
-
-                    var resourceEndpoint = new MessageReceivingEndpoint(baseAddress + endpoint, resourceHttpMethod);
-                    var httpRequest = smugmugConsumer.PrepareAuthorizedRequest(resourceEndpoint, smugmugTokenManager.AccessToken);
-                    client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("OAuth", httpRequest.Headers["Authorization"].Substring(6));
-                }
-                else
-                {
-                    throw new NotSupportedException(string.Format("LoginType {0} is unsupported", LoginType));
-                }
-
-                HttpResponseMessage httpResponse = client.GetAsync(endpoint).Result;
                 System.Diagnostics.Trace.WriteLine(string.Format("GET {0}", httpResponse.RequestMessage.RequestUri));
                 httpResponse.EnsureSuccessStatusCode();
-                GetResponseWithExpansionStub<T, TE> contentResponse = await httpResponse.Content.ReadAsAsync<GetResponseWithExpansionStub<T, TE>>();
+                Interlocked.Add(ref _responseBytes, httpResponse.Content.Headers.ContentLength ?? 0);
+                var parseSw = Stopwatch.StartNew();
+                GetResponseWithExpansionStub<T, TE> contentResponse = await httpResponse.Content.ReadAsAsync<GetResponseWithExpansionStub<T, TE>>(cancellationToken).ConfigureAwait(false);
+                Interlocked.Add(ref _parseTicks, parseSw.Elapsed.Ticks);
                 System.Diagnostics.Trace.WriteLine(string.Format("---{0}:{1}", contentResponse.Code, contentResponse.Message));
 
                 return new Tuple<T, Dictionary<string, TE>>(contentResponse.Response, contentResponse.Expansions);
@@ -346,17 +393,27 @@ namespace SmugMug.NET
         #endregion
 
         #region User
-        public async Task<User> GetUser(string userNickName)
+        public Task<User> GetUser(string userNickName)
+        {
+            return GetUser(userNickName, CancellationToken.None);
+        }
+
+        public async Task<User> GetUser(string userNickName, CancellationToken cancellationToken)
         {
             string endpoint = string.Format("user/{0}", userNickName);
-            UserGetResponse response = await GetRequest<UserGetResponse>(SMUGMUG_API_v2_ApiEndpoint, endpoint);
+            UserGetResponse response = await GetRequest<UserGetResponse>(SMUGMUG_API_v2_ApiEndpoint, endpoint, cancellationToken).ConfigureAwait(false);
             return response.User;
         }
 
-        public async Task<User> GetAuthenticatedUser()
+        public Task<User> GetAuthenticatedUser()
+        {
+            return GetAuthenticatedUser(CancellationToken.None);
+        }
+
+        public async Task<User> GetAuthenticatedUser(CancellationToken cancellationToken)
         {
             string endpoint = "/api/v2!authuser";
-            UserGetResponse response = await GetRequest<UserGetResponse>(endpoint);
+            UserGetResponse response = await GetRequest<UserGetResponse>(endpoint, cancellationToken).ConfigureAwait(false);
             return response.User;
         }
 
@@ -692,14 +749,15 @@ namespace SmugMug.NET
             return response.Album;
         }
 
-        private async Task<List<Album>> GetPagedAlbums(string initialUri, int maxCount)
+        private async Task<List<Album>> GetPagedAlbums(string initialUri, int maxCount, CancellationToken cancellationToken = default)
         {
             List<Album> results = new List<Album>();
             string nextPage = initialUri;
             AlbumPagesResponse albumPagesResponse;
             do
             {
-                albumPagesResponse = await GetRequest<AlbumPagesResponse>(nextPage);
+                cancellationToken.ThrowIfCancellationRequested();
+                albumPagesResponse = await GetRequest<AlbumPagesResponse>(nextPage, cancellationToken).ConfigureAwait(false);
                 if (albumPagesResponse.Album != null)
                 {
                     results.AddRange(albumPagesResponse.Album);
@@ -723,9 +781,14 @@ namespace SmugMug.NET
             return results;
         }
 
-        public async Task<List<Album>> GetAlbums(User user, int maxAlbumCount = int.MaxValue)
+        public Task<List<Album>> GetAlbums(User user, int maxAlbumCount = int.MaxValue)
         {
-            return await GetPagedAlbums(user.Uris.UserAlbums.Uri, maxAlbumCount);
+            return GetAlbums(user, maxAlbumCount, CancellationToken.None);
+        }
+
+        public async Task<List<Album>> GetAlbums(User user, int maxAlbumCount, CancellationToken cancellationToken)
+        {
+            return await GetPagedAlbums(user.Uris.UserAlbums.Uri, maxAlbumCount, cancellationToken).ConfigureAwait(false);
         }
 
         public async Task<List<Album>> GetFeaturedAlbums(User user, int maxAlbumCount = int.MaxValue)
@@ -733,7 +796,11 @@ namespace SmugMug.NET
             return await GetPagedAlbums(user.Uris.UserFeaturedAlbums.Uri, maxAlbumCount);
         }
 
-        private async Task<AlbumImagesWithSizes> GetPagedAlbumImagesWithSizes(string initialUri, int maxCount)
+        // Back to the query that gave the correct count (20k). _filteruri=ImageSizes dropped the
+        // count to 13k, so it is not used.
+        private const string ImagePageQuery = "_expand=ImageSizes";
+
+        private async Task<AlbumImagesWithSizes> GetPagedAlbumImagesWithSizes(string initialUri, int maxCount, CancellationToken cancellationToken = default)
         {
             var result = new AlbumImagesWithSizes
             {
@@ -742,25 +809,36 @@ namespace SmugMug.NET
             };
             string nextPage = initialUri;
             var breaker = nextPage.Contains('?') ? "&" : "?";
-            nextPage = string.Format("{0}{1}_expand=ImageSizes", nextPage, breaker);
+            nextPage = string.Format("{0}{1}{2}", nextPage, breaker, ImagePageQuery);
             //AlbumImagePagesResponse albumImagePagesResponse;
             //ImageSizesGetResponse albumImageSizesResponse;
             Tuple<AlbumImagePagesResponse, Dictionary<string, ImageSizesGetResponse>> response = null;
             do
             {
-                response = await GetRequestWithExpansions<AlbumImagePagesResponse, ImageSizesGetResponse>(nextPage);
+                cancellationToken.ThrowIfCancellationRequested();
+                response = await GetRequestWithExpansions<AlbumImagePagesResponse, ImageSizesGetResponse>(nextPage, cancellationToken).ConfigureAwait(false);
 
                 if (response.Item1.AlbumImage != null)
                 {
 //                    Debug.WriteLine("Success: " + nextPage);
                     result.AlbumImages.AddRange(response.Item1.AlbumImage);
-                    result.ImageSizes = result.ImageSizes.Concat(response.Item2).GroupBy(d => d.Key).ToDictionary(d => d.Key, d => d.First().Value);
+                    // Incremental merge (first value per key wins); the old full rebuild per page was O(pages * total).
+                    if (response.Item2 != null)
+                    {
+                        foreach (var kv in response.Item2)
+                        {
+                            if (!result.ImageSizes.ContainsKey(kv.Key))
+                            {
+                                result.ImageSizes.Add(kv.Key, kv.Value);
+                            }
+                        }
+                    }
                     if (response.Item1.Pages != null)
                     {
                         nextPage = response.Item1.Pages.NextPage;
-                        if (!String.IsNullOrEmpty(nextPage))
+                        if (!String.IsNullOrEmpty(nextPage) && !nextPage.Contains("_expand=ImageSizes"))
                         {
-                            nextPage = string.Format("{0}{2}{1}", nextPage, "_expand=ImageSizes", nextPage.Contains('?') ? "&" : "?");
+                            nextPage = string.Format("{0}{2}{1}", nextPage, ImagePageQuery, nextPage.Contains('?') ? "&" : "?");
                         }
                     }
                     else
@@ -780,9 +858,14 @@ namespace SmugMug.NET
             return result;
         }
 
-        public async Task<AlbumImagesWithSizes> GetAlbumImagesWithSizes(Album album, int maxAlbumImageCount = int.MaxValue)
+        public Task<AlbumImagesWithSizes> GetAlbumImagesWithSizes(Album album, int maxAlbumImageCount = int.MaxValue)
         {
-            return await GetPagedAlbumImagesWithSizes(album.Uris.AlbumImages.Uri, maxAlbumImageCount);
+            return GetAlbumImagesWithSizes(album, maxAlbumImageCount, CancellationToken.None);
+        }
+
+        public async Task<AlbumImagesWithSizes> GetAlbumImagesWithSizes(Album album, int maxAlbumImageCount, CancellationToken cancellationToken)
+        {
+            return await GetPagedAlbumImagesWithSizes(album.Uris.AlbumImages.Uri, maxAlbumImageCount, cancellationToken).ConfigureAwait(false);
         }
 
         private async Task<List<AlbumImage>> GetPagedAlbumImages(string initialUri, int maxCount)
@@ -898,7 +981,6 @@ namespace SmugMug.NET
             ImageGetResponse response = await GetRequest<ImageGetResponse>(SMUGMUG_API_v2_ApiEndpoint, endpoint);
             return response.Image;
         }
-
         public async Task<Image> GetImage(ImageUpload imageUpload)
         {
             var imageKey = GetImageKey(imageUpload);
